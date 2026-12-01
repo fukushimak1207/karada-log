@@ -31,7 +31,7 @@ const ROLLER_SUB = 'ローラー';   // 腰を痛めやすいので2日に1回�
 const GEAR_CHOICES = ['なし', 'マット', 'タオル', '椅子', 'ペットボトル', 'ローラー', 'チューブ'];
 const ROLLER_REST_DAYS = 1;
 const BACKUP_REMIND_DAYS = 30;
-const APP_VERSION = 'karadalog-cf-v55';   // sw.js の CACHE_VERSION と合わせる
+const APP_VERSION = 'karadalog-cf-v56';   // sw.js の CACHE_VERSION と合わせる
 /* 体組成を測る日の知らせ。アプリは数値を持たない(測った日付だけ)。
  * Web アプリは定時に自分で通知を出せないので、開いたときに画面へ出すだけにしている。 */
 const MEASURE_GAP_WARN = 10;       // 前回からこの日数が空いたら、曜日に関係なく知らせる
@@ -320,8 +320,8 @@ function nextPart() {
   if (owed) return owed;
   for (let i = state.logs.length - 1; i >= 0; i--) {
     const l = state.logs[i];
-    // 順番を取り戻すために入れた日は、まわしの数に入れない
-    if (l.slot !== 1 || l.owed) continue;
+    // 順番を取り戻すために入れた日と、同じ日に足したおまけの部位(skip)は、まわしの数に入れない
+    if (l.slot !== 1 || l.owed || l.skip) continue;
     const idx = PARTS.indexOf(l.part);
     if (idx < 0) continue;
     for (let k = 1; k <= PARTS.length; k++) {
@@ -346,10 +346,10 @@ function todayPart() {
   return nextPart();
 }
 
-/* 今日だけ部位を入れ替える。今日の記録を始めた後は変えない(何をやったか分からなくなる) */
+/* 今日だけ部位を入れ替える。記録を始めた後に変えたときは「同じ日に別の部位も足す」意味になり、
+ * まわしの扱いは記録したときに settleLater() が決める */
 function setTodayPart(part) {
   if (!PARTS.includes(part)) return false;
-  if (logsOf(todayStr()).some(l => l.slot === 1)) return false;
   state.partPick = { d: todayStr(), part };
   save();
   return true;
@@ -371,6 +371,26 @@ function settleOwed(part) {
     push = wanted;
   }
   return { owed: i >= 0, push: push };
+}
+
+/* 今日2つ目以降の記録(メニューの種目)。まわしの数に入れるかどうかを決める。
+ * - 同じ部位の続き: その部位の最初の記録に合わせる。ただし後から別の部位で順番が進んでいたら数えない
+ *   (数えると、最後に記録した部位の次からまわしが戻ってしまう)
+ * - 別の部位を足した: 飛ばしていた部位なら借りを返したことにする。次に来るはずの部位なら
+ *   順番を1つ進める。それ以外はおまけとして数えない */
+function settleLater(part) {
+  const today = logsOf(todayStr()).filter(l => l.slot === 1);
+  const same = today.filter(l => l.part === part);
+  if (same.length) {
+    const counted = today.filter(l => !l.owed && !l.skip);
+    const last = counted[counted.length - 1];
+    return { skip: !!(same[0].owed || same[0].skip) || !!(last && last.part !== part) };
+  }
+  if (!Array.isArray(state.owed)) state.owed = [];
+  const i = state.owed.indexOf(part);
+  if (i >= 0) { state.owed.splice(i, 1); return { owed: true }; }
+  if (part === nextPart()) return {};
+  return { skip: true };
 }
 
 /* 取り消したときに、ずらした順番も元へ戻す(消すのは今日の分だけなので、そのまま逆をやれる) */
@@ -1996,10 +2016,13 @@ const KIND = {
 
 /* 今日のメニュー。部位は1本目と同じローテ、種目数は選んだ時間で決まる */
 function menuFor(minutes) {
-  /* 今日すでに記録があれば、その部位のまま続ける。
+  /* 今日手で選んだ部位があればそれ(記録の後に別の部位へ切り替えた場合も)。
+   * 無ければ、今日すでに記録した部位のまま続ける。
    * nextPart() をそのまま使うと、1種目やった時点で残りが翌日の部位に変わってしまう。 */
+  const pick = state.partPick;
   const first = logsOf(todayStr()).find(l => l.slot === 1);
-  const part = first ? first.part : todayPart();
+  const part = pick && pick.d === todayStr() && PARTS.includes(pick.part) ? pick.part
+    : first ? first.part : todayPart();
   const n = Math.max(1, Math.round((Number(minutes) || MIN_PER_EX) / MIN_PER_EX));
   // 今日やった分は上に残す。消すと何をやったか分からなくなる(チューブなしに切り替えた後も)
   const doneKeys = logsOf(todayStr()).filter(l => l.ex).map(l => l.ex);
@@ -2053,7 +2076,7 @@ function recordEx(key, done, sets) {
   const ex = exOf(key);
   if (!ex) return;
   const before = rxOf(key);
-  const st = firstOfToday() ? settleOwed(ex.part) : {};
+  const st = firstOfToday() ? settleOwed(ex.part) : settleLater(ex.part);
   const log = {
     d: todayStr(), id: 'ex:' + key, ex: key, part: ex.part,
     level: String(before.load), spare: null, slot: 1, done: Number(done),
@@ -2066,6 +2089,7 @@ function recordEx(key, done, sets) {
   };
   if (st.owed) log.owed = true;
   if (st.push) log.owedPush = st.push;
+  if (st.skip) log.skip = true;
   state.logs.push(log);
   clearDraft(key);
   applyResult(key, done);
@@ -2369,11 +2393,14 @@ function renderMenu() {
       `<button type="button" class="time-tile${!!state.noTube === v ? ' on' : ''}" data-tube="${v ? 'off' : 'on'}">${label}</button>`).join('') +
     `</div>`;
 
-  // 記録を始める前だけ、今日の部位を入れ替えられる
-  const head = firstOfToday()
-    ? `<div class="time-grid">` + PARTS.map(p =>
-        `<button type="button" class="time-tile${p === menu.part ? ' on' : ''}" data-part="${p}">${escapeHtml(PART_LABEL[p])}</button>`).join('') + `</div>`
-    : `<h2 class="sec-title">${escapeHtml(PART_LABEL[menu.part] || '')}</h2>`;
+  // 部位はいつでも入れ替えられる。記録の後に変えると、同じ日に別の部位を足すことになる。
+  // 今日やった部位には ✓ を付ける
+  const doneParts = new Set(logsOf(todayStr()).filter(l => l.ex).map(l => l.part));
+  const head = `<div class="time-grid">` + PARTS.map(p =>
+      `<button type="button" class="time-tile${p === menu.part ? ' on' : ''}" data-part="${p}">` +
+      `${doneParts.has(p) ? '✓' : ''}${escapeHtml(PART_LABEL[p])}</button>`).join('') + `</div>` +
+    (doneParts.size && !doneParts.has(menu.part)
+      ? `<p class="note">${escapeHtml(PART_LABEL[menu.part] || '')}を今日の分に足します。</p>` : '');
 
   el.innerHTML = `
     <div class="time-grid">${times}</div>
@@ -2396,7 +2423,8 @@ function bindMenu() {
       return;
     }
 
-    const pt = ev.target.closest('[data-part]');
+    // 動画タブの「やった」にも data-part があるので、メニューの中のタイルだけを見る
+    const pt = ev.target.closest('#menu-area [data-part]');
     if (pt) {
       if (setTodayPart(pt.dataset.part)) renderMenu();
       return;
