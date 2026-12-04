@@ -34,7 +34,8 @@ gh issue close <番号> --repo fukushimak1207/karada-log-feedback
 | 名前 | 中身 |
 |---|---|
 | `GITHUB_FEEDBACK_TOKEN` | Issues の読み書きだけを許可した GitHub の鍵。**期限切れに注意** |
-| `FEEDBACK_AIKOTOBA` | 合言葉。アプリが送ってきた値と照合する |
+| `FEEDBACK_AIKOTOBA` | 合言葉。アプリが送ってきた値と照合する（同期 `/api/sync` も同じ合言葉を使う） |
+| `SYNC_DB` | 同期用の D1 データベースの紐づけ（Bindings で設定。中身は端末で暗号化した記録だけ） |
 
 - このアプリに**ログインは無い**。合言葉がサーバー側の入口を守っている
 - ローカルで試すときは、鍵をファイルに書かず、その場で渡す

@@ -31,7 +31,7 @@ const ROLLER_SUB = 'ローラー';   // 腰を痛めやすいので2日に1回�
 const GEAR_CHOICES = ['なし', 'マット', 'タオル', '椅子', 'ペットボトル', 'ローラー', 'チューブ'];
 const ROLLER_REST_DAYS = 1;
 const BACKUP_REMIND_DAYS = 30;
-const APP_VERSION = 'karadalog-cf-v56';   // sw.js の CACHE_VERSION と合わせる
+const APP_VERSION = 'karadalog-cf-v57';   // sw.js の CACHE_VERSION と合わせる
 /* 体組成を測る日の知らせ。アプリは数値を持たない(測った日付だけ)。
  * Web アプリは定時に自分で通知を出せないので、開いたときに画面へ出すだけにしている。 */
 const MEASURE_GAP_WARN = 10;       // 前回からこの日数が空いたら、曜日に関係なく知らせる
@@ -283,12 +283,18 @@ function load() {
 }
 
 function save() {
+  // 同期しているときは、中身が変わった時刻を残す(両方の端末で変えたとき、設定は後の方を使うため)
+  if (sync.code && !syncApplying) {
+    const h = contentHash(state);
+    if (h !== savedHash) { savedHash = h; state.savedAt = Date.now(); }
+  }
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(state));
   } catch (e) {
     toast('保存できませんでした（ブラウザの設定を確認してください）');
     console.error(e);
   }
+  if (!syncApplying) syncSchedule();
 }
 
 function videos() {
@@ -1126,6 +1132,7 @@ function renderSettings() {
   renderLevels();
   renderVideoList();
   renderBackupNote();
+  renderSync();
 }
 
 function renderPartSelect() {
@@ -1206,6 +1213,368 @@ function importJson(file) {
     }
   };
   reader.readAsText(file);
+}
+
+/* ---------- 別の端末と同期 ---------- */
+/* 送り先は Cloudflare Pages Functions(/api/sync) 経由の D1。
+ * 記録はこの端末の中で暗号化してから送る。鍵は同期コードから作り、サーバーには送らない。
+ * サーバーが受け取るのは「同期コードのハッシュ(置き場所の名前)」と暗号文だけ。
+ *
+ * 取り合いの決まり:
+ *  - サーバーの版がこちらより進んでいて、こちらに送っていない変更が無い → サーバーの中身に置き換える
+ *  - 両方に変更がある → 記録(logs)は両方を残してまとめ、それ以外の設定は後から変えた側を使う
+ *  - まとめた結果をもう一度送る */
+
+const SYNC_API = '/api/sync';
+const SYNC_KEY = 'karadalog.sync';   // 同期コードと、最後に合わせた版。これ自体は同期しない
+// 端末ごとに持つ項目(送らない・上書きしない)。savedAt は送るが、中身の比べ合いからは外す
+const SYNC_LOCAL = ['lastExport', 'vol', 'draft', 'savedAt'];
+const SYNC_ALPHA = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';   // I と O を外した32文字
+const SYNC_CODE_LEN = 16;
+
+let sync = { code: '', rev: 0, hash: '', last: null };
+let syncBusy = false, syncAgain = false, syncTimer = null, syncApplying = false;
+let savedHash = '';      // 今の中身のハッシュ。sync.hash(サーバーにある中身)と違えば未送信の変更あり
+let syncShow = false;
+
+function syncLoad() {
+  try {
+    const p = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null');
+    if (p && typeof p.code === 'string' && p.code.length === SYNC_CODE_LEN) {
+      sync = { code: p.code, rev: Number(p.rev) || 0, hash: String(p.hash || ''), last: p.last || null };
+    }
+  } catch (e) { /* 読めなければ同期していない扱い */ }
+  savedHash = contentHash(state);
+}
+
+function syncSave() {
+  try { localStorage.setItem(SYNC_KEY, JSON.stringify(sync)); } catch (e) { /* 次の同期で取り戻せる */ }
+}
+
+// キーの並びに左右されないように、キーを並べ替えてから文字列にする
+function stableStringify(v) {
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return '{' + Object.keys(v).sort().filter(k => v[k] !== undefined)
+      .map(k => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+  }
+  return JSON.stringify(v === undefined ? null : v);
+}
+
+// 中身が変わったかを見るだけのハッシュ(FNV-1a を2通り)。暗号の役目は持たせない
+function hashStr(str) {
+  let a = 0x811c9dc5, b = 0x01000193 ^ str.length;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    a = Math.imul(a ^ c, 16777619);
+    b = Math.imul(b ^ c, 2246822519);
+  }
+  return (a >>> 0).toString(16) + (b >>> 0).toString(16);
+}
+
+function syncPayload(s) {
+  const o = {};
+  Object.keys(s).forEach(k => { if (!SYNC_LOCAL.includes(k)) o[k] = s[k]; });
+  return o;
+}
+
+function contentHash(s) { return hashStr(stableStringify(syncPayload(s))); }
+
+/* 両方に変更があったときのまとめ方。記録は両方残し、設定は後から変えた側を使う */
+function mergeStates(local, remote) {
+  // 同じ時刻なら同期先(サーバー)を使う
+  const newer = (Number(remote.savedAt) || 0) >= (Number(local.savedAt) || 0) ? remote : local;
+  const older = newer === local ? remote : local;
+  const out = JSON.parse(JSON.stringify(newer));
+  // 同じ記録かどうかは、あとから書き換わる項目(余力の答え spare など)を除いて比べる
+  const keyOf = l => stableStringify([l.d, l.id, l.slot, l.ex || null, l.level, l.done ?? null, l.sets || null]);
+  const seen = new Set();
+  const logs = [];
+  [newer, older].forEach(s => (Array.isArray(s.logs) ? s.logs : []).forEach(l => {
+    const k = keyOf(l);
+    if (seen.has(k)) return;
+    seen.add(k);
+    logs.push(JSON.parse(JSON.stringify(l)));
+  }));
+  // 日付順に並べ直す。同じ日の中は元の順のまま(sort は順番を崩さない)
+  logs.sort((x, y) => (x.d < y.d ? -1 : x.d > y.d ? 1 : 0));
+  out.logs = logs;
+  SYNC_LOCAL.forEach(k => { if (k in local) out[k] = local[k]; else delete out[k]; });
+  out.savedAt = Math.max(Number(local.savedAt) || 0, Number(remote.savedAt) || 0);
+  return out;
+}
+
+function syncReady() {
+  return Boolean(window.crypto && crypto.subtle && typeof CompressionStream === 'function'
+    && typeof DecompressionStream === 'function');
+}
+
+function newSyncCode() {
+  const r = crypto.getRandomValues(new Uint8Array(SYNC_CODE_LEN));
+  return Array.from(r, n => SYNC_ALPHA[n & 31]).join('');
+}
+
+// 打ち込まれたコードをならす(小文字・区切り・空白を許す)。形が違えば空文字
+function normSyncCode(s) {
+  const c = String(s || '').toUpperCase().split('').filter(ch => SYNC_ALPHA.includes(ch)).join('');
+  return c.length === SYNC_CODE_LEN ? c : '';
+}
+
+function fmtSyncCode(c) { return c.match(/.{1,4}/g).join('-'); }
+
+function bytesToHex(buf) { return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join(''); }
+
+function bytesToB64(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function b64ToBytes(str) {
+  const s = atob(str);
+  const u8 = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8;
+}
+
+async function syncKeys(code) {
+  const enc = new TextEncoder();
+  const idBuf = await crypto.subtle.digest('SHA-256', enc.encode('karadalog-id:' + code));
+  const keyBuf = await crypto.subtle.digest('SHA-256', enc.encode('karadalog-key:' + code));
+  const key = await crypto.subtle.importKey('raw', keyBuf, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { id: bytesToHex(idBuf), key };
+}
+
+async function gzipBytes(u8, unzip) {
+  const stream = new Blob([u8]).stream()
+    .pipeThrough(unzip ? new DecompressionStream('gzip') : new CompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+// 暗号文の形: "v1." + base64(iv 12バイト + AES-GCM の暗号文)。中身は gzip した JSON
+async function sealData(obj, key) {
+  const plain = await gzipBytes(new TextEncoder().encode(JSON.stringify(obj)));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+  const all = new Uint8Array(iv.length + ct.length);
+  all.set(iv); all.set(ct, iv.length);
+  return 'v1.' + bytesToB64(all);
+}
+
+async function openData(str, key) {
+  if (typeof str !== 'string' || !str.startsWith('v1.')) throw new Error('形式が違います');
+  const all = b64ToBytes(str.slice(3));
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: all.subarray(0, 12) }, key, all.subarray(12));
+  const obj = JSON.parse(new TextDecoder().decode(await gzipBytes(new Uint8Array(plain), true)));
+  if (!obj || !Array.isArray(obj.logs)) throw new Error('形式が違います');
+  return obj;
+}
+
+/* 受け取った中身を、この端末の項目(音量など)は残したまま入れる */
+function applyState(obj) {
+  const next = Object.assign({}, obj);
+  SYNC_LOCAL.forEach(k => { if (k !== 'savedAt') { if (k in state) next[k] = state[k]; else delete next[k]; } });
+  syncApplying = true;
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify(next));
+    load();
+    save();
+  } finally { syncApplying = false; }
+  savedHash = contentHash(state);
+  render();
+  if (!$('#tab-menu').hidden) renderMenu();
+  if (!$('#tab-stretch').hidden) renderStretch();
+  if (!$('#settings').hidden) renderSettings();
+}
+
+/* 中身が変わったら、少し待ってから送る(続けて押したときに何度も送らないため) */
+function syncSchedule(ms) {
+  if (!sync.code || savedHash === sync.hash) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, ms || 2000);
+}
+
+class SyncError extends Error {
+  constructor(status, msg) { super(msg); this.status = status; }
+}
+
+async function syncFetch(opts) {
+  let r;
+  try { r = await fetch(SYNC_API, Object.assign({ cache: 'no-store' }, opts)); } catch (e) {
+    throw new SyncError(0, '通信できませんでした。次に開いたときにもう一度試します');
+  }
+  const res = await r.json().catch(() => ({}));
+  if (r.ok || r.status === 409) return Object.assign({ status: r.status }, res);
+  if (r.status === 401) {
+    fbState.aikotoba = '';      // 合言葉が違えば入れ直してもらう
+    fbSave();
+  }
+  throw new SyncError(r.status, res.error || `同期できませんでした(${r.status})`);
+}
+
+async function syncGet(id) {
+  // 合言葉と ID は URL に載せない(通信記録やブラウザの履歴に残るため)。ヘッダーで送る
+  return syncFetch({ headers: { 'X-Aikotoba': fbState.aikotoba, 'X-Sync-Id': id } });
+}
+
+/* サーバーの中身を取り込む。こちらに未送信の変更があればまとめる */
+async function syncTakeIn(res, key) {
+  if (!res.data) { sync.rev = Number(res.rev) || 0; sync.hash = ''; return; }   // サーバーに無い → こちらを送る
+  const remote = await openData(res.data, key);
+  const remoteHash = contentHash(remote);
+  const dirty = savedHash !== sync.hash;
+  sync.rev = Number(res.rev) || 0;
+  sync.hash = remoteHash;
+  if (remoteHash === savedHash) return;            // 中身は同じ。版番号だけ合わせる
+  const mixed = dirty && state.logs.length > 0;   // この端末に記録があって両方を残した
+  applyState(dirty ? mergeStates(state, remote) : remote);
+  toast(mixed ? '別の端末の記録とまとめました' : '別の端末の記録を取り込みました');
+}
+
+async function syncNow() {
+  if (!sync.code || !syncReady() || !fbState.aikotoba) return;
+  if (syncBusy) { syncAgain = true; return; }
+  clearTimeout(syncTimer);
+  // 運動の途中で画面が入れ替わらないよう、終わるまで待つ
+  if (!$('#run').hidden) { syncTimer = setTimeout(syncNow, 30000); return; }
+  syncBusy = true;
+  renderSync('同期しています…');
+  let msg;          // 失敗したときだけ入れる。空なら「最後に同期」を出す
+  try {
+    const { id, key } = await syncKeys(sync.code);
+    const res = await syncGet(id);
+    if (Number(res.rev) !== sync.rev) await syncTakeIn(res, key);
+    // こちらに送っていない変更があれば送る。途中で別の端末に先を越されたら、まとめ直してもう一度
+    for (let i = 0; i < 3 && savedHash !== sync.hash; i++) {
+      const sent = savedHash;
+      const data = await sealData(Object.assign(syncPayload(state), { savedAt: state.savedAt || 0 }), key);
+      const w = await syncFetch({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ aikotoba: fbState.aikotoba, id, base: sync.rev, data }),
+      });
+      if (w.status === 409) { await syncTakeIn(w, key); continue; }
+      sync.rev = Number(w.rev) || 0;
+      sync.hash = sent;
+    }
+    sync.last = Date.now();
+  } catch (e) {
+    console.warn('同期できませんでした', e);
+    msg = e instanceof SyncError ? e.message
+      : 'この同期コードの記録を開けませんでした。コードが合っているか確かめてください';
+  } finally {
+    syncSave();
+    syncBusy = false;
+    renderSync(msg);
+    if (syncAgain) { syncAgain = false; syncSchedule(500); }
+  }
+}
+
+/* 合言葉の欄が出ていれば、そこから受け取る。無ければ false */
+function syncTakeAikotoba() {
+  if (fbState.aikotoba) return true;
+  const word = $('#sync-aikotoba').value.trim();
+  if (!word) {
+    renderSync('合言葉を入れてください');
+    $('#sync-aikotoba').focus();
+    return false;
+  }
+  fbState.aikotoba = word;
+  fbSave();
+  return true;
+}
+
+/* 1台目: コードを作って、今の記録を送る */
+async function syncStart() {
+  if (!syncReady()) { renderSync('この端末のブラウザでは同期を使えません'); return; }
+  if (!syncTakeAikotoba()) return;
+  sync = { code: newSyncCode(), rev: 0, hash: '', last: null };
+  state.savedAt = Date.now();          // 1台目の設定を、これから同期する設定の元にする
+  save();
+  savedHash = contentHash(state);
+  syncShow = true;
+  syncSave();
+  await syncNow();
+  if (!sync.last) syncStopQuiet();      // 1回目が通らなければ、始めなかったことにする
+  renderSync($('#sync-msg').textContent);
+}
+
+/* 2台目以降: 1台目で出したコードでつなぐ。サーバーに記録が無いコードは受け付けない */
+async function syncJoin() {
+  if (!syncReady()) { renderSync('この端末のブラウザでは同期を使えません'); return; }
+  const code = normSyncCode($('#sync-code-in').value);
+  if (!code) { renderSync(`同期コードは英数字${SYNC_CODE_LEN}文字です。打ち間違いがないか確かめてください`); return; }
+  if (!syncTakeAikotoba()) return;
+  renderSync('つないでいます…');
+  try {
+    const { id } = await syncKeys(code);
+    const res = await syncGet(id);
+    if (!res.data) { renderSync('このコードの記録が見つかりません。打ち間違いがないか確かめてください'); return; }
+  } catch (e) {
+    renderSync(e.message);
+    return;
+  }
+  const n = state.logs.length;
+  if (n && !confirm(`この端末の記録(${n}件)は、同期先の記録とまとめます。設定(レベル・処方など)は同期先のものになります。よろしいですか。`)) {
+    renderSync('');
+    return;
+  }
+  // 設定は同期先を使うので、この端末の「最後に変えた時刻」を最も古くしておく
+  state.savedAt = 0;
+  save();
+  sync = { code, rev: 0, hash: '', last: null };
+  savedHash = contentHash(state);
+  syncSave();
+  $('#sync-code-in').value = '';
+  await syncNow();
+}
+
+function syncStopQuiet() {
+  clearTimeout(syncTimer);
+  sync = { code: '', rev: 0, hash: '', last: null };
+  syncShow = false;
+  try { localStorage.removeItem(SYNC_KEY); } catch (e) { /* 消せなくても code が空なら同期しない */ }
+}
+
+function syncStop() {
+  if (!confirm('この端末の同期をやめます。この端末の記録はそのまま残ります。ほかの端末の同期は続きます。よろしいですか。')) return;
+  syncStopQuiet();
+  renderSync('この端末の同期をやめました');
+}
+
+function renderSync(msg) {
+  const area = $('#sync-area');
+  if (!area) return;
+  const on = Boolean(sync.code);
+  $('#sync-off').hidden = on;
+  $('#sync-on').hidden = !on;
+  $('#sync-aikotoba-field').hidden = Boolean(fbState.aikotoba) || on;
+  if (on) {
+    $('#sync-code').textContent = syncShow ? fmtSyncCode(sync.code) : '••••-••••-••••-••••';
+    $('#btn-sync-show').textContent = syncShow ? '隠す' : '表示';
+  }
+  const el = $('#sync-msg');
+  if (msg !== undefined) el.textContent = msg;
+  else if (!syncReady()) el.textContent = 'この端末のブラウザでは同期を使えません';
+  else if (on && !fbState.aikotoba) el.textContent = '合言葉が消えています。いったん同期をやめて、つなぎ直してください';
+  else if (on) el.textContent = sync.last ? `最後に同期: ${new Date(sync.last).toLocaleString('ja-JP')}` : 'まだ同期できていません';
+  else el.textContent = '';
+}
+
+function bindSync() {
+  $('#btn-sync-start').addEventListener('click', syncStart);
+  $('#btn-sync-join').addEventListener('click', syncJoin);
+  $('#btn-sync-now').addEventListener('click', syncNow);
+  $('#btn-sync-stop').addEventListener('click', syncStop);
+  $('#btn-sync-show').addEventListener('click', () => { syncShow = !syncShow; renderSync(); });
+  $('#btn-sync-copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(fmtSyncCode(sync.code)); toast('同期コードをコピーしました'); } catch (e) { toast('コピーできませんでした'); }
+  });
+  // 開き直したとき・電波が戻ったときに合わせる。閉じるときは送り残しを送る
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' || savedHash !== sync.hash) syncNow();
+  });
+  window.addEventListener('online', syncNow);
 }
 
 /* ---------- 意見(フィードバック) ---------- */
@@ -2985,14 +3354,18 @@ function bindDemo() {
 
 load();
 fbLoad();
+syncLoad();
 applyLinkPick();
 bind();
+bindSync();
 bindMenu();
 bindRun();
 bindDemo();
 watchFullscreen();
 render();
 showTab('menu');   // 開いたらメニューから
+renderSync();
+syncNow();         // 同期していれば、開いたときに合わせる
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {

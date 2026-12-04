@@ -324,6 +324,17 @@ body.no-scroll { overflow: hidden; }
 }
 #fb-aikotoba-field { border-left: 4px solid var(--accent); padding-left: 12px; }
 
+/* 同期の入力欄(合言葉・同期コード)も同じ見た目にする */
+.sync-input {
+  width: 100%; box-sizing: border-box;
+  padding: 12px 14px; font: inherit;
+  color: inherit; background: var(--card);
+  border: 1px solid var(--line); border-radius: 10px;
+}
+#sync-code-in { letter-spacing: .08em; }
+#sync-code { font-size: 1rem; letter-spacing: .06em; }
+.sync-field { border-left: 4px solid var(--accent); padding-left: 12px; }
+
 /* カードの小さいボタン(別のにする・もう出さない) */
 .sub-row { margin-top: 10px; gap: 8px; }
 .btn.small { padding: 8px 12px; font-size: .86rem; flex: 1; }
