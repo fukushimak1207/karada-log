@@ -150,6 +150,8 @@ main { padding: 0 16px; max-width: 560px; margin: 0 auto; }
 .file-label { cursor: pointer; }
 
 .note { font-size: .82rem; color: var(--ink-sub); margin: 10px 0 0; }
+.backup-banner { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 10px 0; padding: 8px 12px; border-radius: 10px; background: var(--card, #fff); border: 1px solid var(--accent); font-size: .85rem; }
+.backup-banner .btn { flex: none; }
 
 /* 記録済みの表示 */
 .done-card { background: var(--card); border: 1px solid var(--accent); border-radius: var(--radius); padding: 16px; }

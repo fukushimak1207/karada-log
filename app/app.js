@@ -31,7 +31,7 @@ const ROLLER_SUB = 'ローラー';   // 腰を痛めやすいので2日に1回�
 const GEAR_CHOICES = ['なし', 'マット', 'タオル', '椅子', 'ペットボトル', 'ローラー', 'チューブ'];
 const ROLLER_REST_DAYS = 1;
 const BACKUP_REMIND_DAYS = 30;
-const APP_VERSION = 'karadalog-cf-v57';   // sw.js の CACHE_VERSION と合わせる
+const APP_VERSION = 'karadalog-cf-v58';   // sw.js の CACHE_VERSION と合わせる
 /* 体組成を測る日の知らせ。アプリは数値を持たない(測った日付だけ)。
  * Web アプリは定時に自分で通知を出せないので、開いたときに画面へ出すだけにしている。 */
 const MEASURE_GAP_WARN = 10;       // 前回からこの日数が空いたら、曜日に関係なく知らせる
@@ -1096,6 +1096,21 @@ function renderHistory() {
 }
 
 function renderBackupNote() {
+  // 最初の画面の催促: 記録があって、一度も書き出していないか、前回から30日以上
+  const banner = $('#backup-banner');
+  if (banner) {
+    let msg = '';
+    if (state.logs.length) {
+      if (!state.lastExport) msg = 'まだ一度も記録を書き出していません';
+      else {
+        const d = diffDays(todayStr(), state.lastExport);
+        if (d >= BACKUP_REMIND_DAYS) msg = `記録の書き出しから${d}日たちました`;
+      }
+    }
+    banner.hidden = !msg;
+    $('#backup-banner-text').textContent = msg;
+  }
+  renderPersist();
   const el = $('#backup-note');
   if (!el) return;
   if (!state.logs.length) { el.textContent = ''; return; }
@@ -1107,6 +1122,42 @@ function renderBackupNote() {
   el.textContent = n >= BACKUP_REMIND_DAYS
     ? `前回の書き出しから${n}日たっています。書き出しをおすすめします。`
     : `前回の書き出し: ${state.lastExport}`;
+}
+
+// 記録を端末の外へ出す。スマホは共有シート(Google ドライブなどを選ぶ)、PC と共有できない端末はダウンロード。
+// 共有は .json を受け付けないので .txt にする(中身は JSON のまま。読み込みはどちらも可)。
+// 戻り値: 'shared' | 'downloaded' | 'cancelled'
+async function saveOutside(text, baseName) {
+  const file = new File([text], `${baseName}.txt`, { type: 'text/plain' });
+  const mobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+  if (mobile && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: baseName });
+      return 'shared';
+    } catch (e) {
+      if (e.name === 'AbortError') return 'cancelled';
+      // それ以外の失敗はダウンロードに切り替える
+    }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  return 'downloaded';
+}
+
+// 空き容量が減ったときにブラウザが記録を自動で消さないよう頼む(消えにくくなるだけで、故障・紛失には効かない)
+async function askPersist() {
+  if (!navigator.storage || !navigator.storage.persist) return null;
+  if (await navigator.storage.persisted()) return true;
+  return navigator.storage.persist();
+}
+async function renderPersist() {
+  const el = $('#set-persist');
+  if (!el) return;
+  const ok = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : null;
+  el.textContent = `消えにくい設定: ${ok === null ? 'この端末では使えません' : ok ? '有効' : '無効'}`;
 }
 
 /* ---------- 設定画面 ---------- */
@@ -1180,18 +1231,14 @@ function ensureVideosCopy() {
 
 /* ---------- 書き出し・読み込み ---------- */
 
-function exportJson() {
+async function exportJson() {
   const data = JSON.stringify(state, null, 2);
-  const blob = new Blob([data], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = `karadalog-${todayStr()}.json`;
-  a.click();
-  URL.revokeObjectURL(a.href);
+  const how = await saveOutside(data, `karadalog-${todayStr()}`);
+  if (how === 'cancelled') return;
   state.lastExport = todayStr();
   save();
   renderBackupNote();
-  toast('書き出しました');
+  toast(how === 'shared' ? '送りました。保存先で届いたか確かめてください' : 'ダウンロードに保存しました');
 }
 
 function importJson(file) {
@@ -2079,6 +2126,7 @@ function bind() {
 
   // 書き出し・読み込み
   $('#btn-export').addEventListener('click', exportJson);
+  $('#backup-banner-go').addEventListener('click', exportJson);
   $('#file-import').addEventListener('change', ev => {
     const f = ev.target.files && ev.target.files[0];
     if (f) importJson(f);
@@ -3354,6 +3402,7 @@ function bindDemo() {
 
 load();
 fbLoad();
+askPersist().catch(() => { });
 syncLoad();
 applyLinkPick();
 bind();

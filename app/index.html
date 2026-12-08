@@ -54,6 +54,12 @@
     </div>
   </section>
 
+  <!-- 書き出しの催促(30日たつと出る) -->
+  <div id="backup-banner" class="backup-banner" hidden>
+    <span id="backup-banner-text"></span>
+    <button id="backup-banner-go" class="btn">書き出す</button>
+  </div>
+
   <!-- 今日やること -->
   <section id="today-area">
     <h2 class="sec-title">今日やること</h2>
@@ -225,9 +231,10 @@
       </p>
       <div class="btn-row">
         <button id="btn-export" class="btn">書き出す（JSON）</button>
-        <label class="btn file-label">読み込む<input type="file" id="file-import" accept=".json,application/json" hidden></label>
+        <label class="btn file-label">読み込む<input type="file" id="file-import" accept=".json,.txt,application/json,text/plain" hidden></label>
       </div>
       <p class="note" id="backup-note"></p>
+      <p class="note" id="set-persist"></p>
     </section>
 
     <section class="pad" id="sync-area">
