@@ -36,7 +36,13 @@
 
   const P = p => [p.x, GROUND - p.y];
 
+  /* 3D 表示のために、描く代わりに体の部品を書き留める入れ物(capture の間だけ使う)。
+   * 体以外のもの(椅子・壁・チューブ・正面向きの肩の線)を描こうとしたら other を立てる */
+  let REC = null;
+  const copyPts = pts => pts.map(p => ({ x: p.x, y: p.y }));
+
   function line(g, pts, color, w) {
+    if (REC) { REC.other = true; return; }
     g.strokeStyle = color; g.lineWidth = w; g.lineCap = 'round'; g.lineJoin = 'round';
     g.beginPath();
     pts.forEach((p, i) => { const [x, y] = P(p); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
@@ -44,12 +50,14 @@
   }
 
   function headAt(g, c, color) {
+    if (REC) { REC.parts.push({ type: 'head', pts: copyPts([c]) }); return; }
     const [x, y] = P(c);
     g.fillStyle = color; g.beginPath(); g.arc(x, y, L.head, 0, Math.PI * 2); g.fill();
   }
 
   /* 床からの四角(椅子・段差など)。x, y は左下 */
   function box(g, x, y, w, h, color) {
+    if (REC) { REC.other = true; return; }
     g.fillStyle = color;
     g.fillRect(x, GROUND - y - h, w, h);
   }
@@ -82,12 +90,16 @@
 
   /* 手前の手足は、背景の色で縁取ってから描く(胴や奥の手足と重なっても形が分かるように) */
   function limb(g, pts, col, far, w) {
+    if (REC) { REC.parts.push({ type: w === TH.leg ? 'leg' : 'arm', pts: copyPts(pts), far: !!far }); return; }
     if (!far && col.card) line(g, pts, col.card, w + 5);
     line(g, pts, far ? col.far : col.ink, w);
   }
   const leg = (g, pts, col, far) => limb(g, pts, col, far, TH.leg);
   const arm = (g, pts, col, far) => limb(g, pts, col, far, TH.arm);
-  const trunk = (g, a, b, col) => line(g, [a, b], col.ink, TH.trunk);
+  const trunk = (g, a, b, col) => {
+    if (REC) { REC.parts.push({ type: 'trunk', pts: copyPts([a, b]) }); return; }
+    line(g, [a, b], col.ink, TH.trunk);
+  };
 
   /* 横向きの立ち姿。足首から上へ角度でつなぐ */
   function stand(ankle, s) {
@@ -1103,10 +1115,11 @@
   }
 
   /* 通り道を点線で引き、向かう先に矢印をつける。forward が false なら B→A */
-  function arrows(g, def, col, forward) {
+  function arrows(g, def, col, forward, proj) {
     g.save();
     g.globalAlpha = 0.9;
-    pathsOf(def).forEach(pts0 => {
+    pathsOf(def).forEach(pts1 => {
+      const pts0 = proj ? pts1.map(proj) : pts1;
       const pts = forward ? pts0 : pts0.slice().reverse();
       g.setLineDash([6, 5]);
       line(g, pts, col.accent, 3.5);
@@ -1148,7 +1161,7 @@
   /* 関節に点を打ち、線を引いた先にポイントを書く。置き場所は関節の左右・上下の候補から、
    * 体や矢印、先に置いた吹き出しにかぶらないところを選ぶ。
    * memo に前の置き場所を覚え、ほぼ同じならそのままにする(動くたびに跳ねないように) */
-  function cue(g, J, c, col, placed, memo, id) {
+  function cue(g, J, c, col, placed, memo, id, ink) {
     const at = J[c.at];
     if (!at) return;
     const [x, y] = P(at);
@@ -1163,7 +1176,7 @@
       const [x0, y0] = cands[k];
       const bx = Math.max(4, Math.min(W - w - 4, x0)), by = Math.max(4, Math.min(H - h - 4, y0));
       const hit = placed.some(r => bx < r.x + r.w + 4 && r.x < bx + w + 4 && by < r.y + r.h + 4 && r.y < by + h + 4);
-      return { bx: bx, by: by, s: inkIn(g, bx, by, w, h) + (hit ? 5000 : 0) + k * 4 + Math.abs(bx - x0) };
+      return { bx: bx, by: by, s: inkIn(ink || g, bx, by, w, h) + (hit ? 5000 : 0) + k * 4 + Math.abs(bx - x0) };
     };
     let best = null, bestK = 0;
     cands.forEach((_, k) => { const r = score(k); if (!best || r.s < best.s) { best = r; bestK = k; } });
@@ -1205,12 +1218,52 @@
     const col = colors();
     const f = frameOf(def.phases, def.cycle, sec);
     const J = def.draw(g, lerpPose(def.A, def.B, f.p), col) || {};
-    hotSpots(g, J, def, col);
-    if (f.dir) arrows(g, def, col, f.dir > 0);
+    return decorate(g, g, def, J, f, col);
+  }
+
+  /* 効く場所・矢印・吹き出しを描く。back は体の後ろ、front は体の前。
+   * proj を渡すと、関節の位置を画面上の位置へ直してから描く(3D 表示用)。
+   * ink は吹き出しの置き場所を探すときに「体が描いてある所」を読む先 */
+  function decorate(back, front, def, J, f, col, proj, ink) {
+    let JP = J;
+    if (proj) {
+      JP = {};
+      Object.keys(J).forEach(k => { const p = J[k]; if (p && typeof p.x === 'number') JP[k] = proj(p); });
+    }
+    hotSpots(back, JP, def, col);
+    if (f.dir) {
+      arrows(front, def, col, f.dir > 0, proj);
+      if (ink && ink !== front) arrows(ink, def, col, f.dir > 0, proj);
+    }
     const placed = [], on = [];
     def._cuePos = def._cuePos || {};
-    def.cues.forEach((c, i) => { if (c.when === f.tag) { cue(g, J, c, col, placed, def._cuePos, i); on.push(i); } });
+    def.cues.forEach((c, i) => { if (c.when === f.tag) { cue(front, JP, c, col, placed, def._cuePos, i, ink); on.push(i); } });
     return { label: f.label, on: on };
+  }
+
+  /* sec 秒目の姿勢を、描かずに体の部品として返す(3D 表示用)。
+   * other が true なら、体のほかに椅子・壁などがある(3D ではまだ出せない) */
+  function capture(def, sec) {
+    const f = frameOf(def.phases, def.cycle, sec);
+    const rec = { parts: [], other: false };
+    REC = rec;
+    let J;
+    try { J = def.draw(NOOP, lerpPose(def.A, def.B, f.p), {}) || {}; } finally { REC = null; }
+    return { f: f, J: J, parts: rec.parts, other: rec.other };
+  }
+
+  /* 吹き出しの置き場所探しに使う、体の大まかな形(太い線)を描く */
+  function silhouette(g, parts, proj) {
+    parts.forEach(o => {
+      if (o.far) return;
+      const pts = o.pts.map(proj);
+      if (o.type === 'head') {
+        const [x, y] = P(pts[0]);
+        g.fillStyle = '#000'; g.beginPath(); g.arc(x, y, L.head, 0, Math.PI * 2); g.fill();
+      } else {
+        line(g, pts, '#000', o.type === 'trunk' ? TH.trunk : o.type === 'leg' ? TH.leg : TH.arm);
+      }
+    });
   }
 
   /* 種目と段階から、再生できる形にして返す。無ければ null */
@@ -1268,5 +1321,11 @@
     make: make,
     Player: Player,
     frameOf: frameOf,
+    // 3D 表示(anime3d.js)が使う
+    size: { W: W, H: H, GROUND: GROUND },
+    colors: colors,
+    capture: capture,
+    decorate: decorate,
+    silhouette: silhouette,
   };
 })();

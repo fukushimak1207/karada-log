@@ -2,13 +2,15 @@
  * アプリのファイルを端末にキャッシュして、通信がなくても開けるようにする。
  * ファイルを更新したら CACHE_VERSION の数字を上げること。上げないと古い画面が出続ける。
  */
-const CACHE_VERSION = 'karadalog-cf-v59';
+const CACHE_VERSION = 'karadalog-cf-v60';
 const ASSETS = [
   './',
   './index.html',
   './style.css',
   './app.js',
   './anime.js',
+  './anime3d.js',
+  './vendor/three.module.min.js',
   './icon.svg',
   './icon-maskable.svg',
   './icon-192.png',

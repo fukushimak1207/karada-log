@@ -535,6 +535,11 @@ body.no-scroll { overflow: hidden; }
 #demo-load { margin: 0 auto 8px; color: var(--ink-sub); }
 #demo-cv { display: block; width: 100%; aspect-ratio: 320 / 232; background: var(--card);
            border: 1px solid var(--line); border-radius: var(--radius); }
+/* 3D のお手本。効く場所・人形・吹き出しの3枚を重ねる。縦になぞると画面が動き、横になぞると回る */
+#demo-3d { position: relative; width: 100%; aspect-ratio: 320 / 232; background: var(--card);
+           border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; touch-action: pan-y; }
+#demo-3d canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: pan-y; }
+#demo-hint { margin: 4px auto 0; font-size: .85rem; color: var(--ink-sub); }
 .demo-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
 #demo-phase { font-size: 1.6rem; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
 .demo-btns { display: flex; gap: 8px; }
