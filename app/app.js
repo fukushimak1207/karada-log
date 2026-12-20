@@ -31,7 +31,7 @@ const ROLLER_SUB = 'ローラー';   // 腰を痛めやすいので2日に1回�
 const GEAR_CHOICES = ['なし', 'マット', 'タオル', '椅子', 'ペットボトル', 'ローラー', 'チューブ'];
 const ROLLER_REST_DAYS = 1;
 const BACKUP_REMIND_DAYS = 30;
-const APP_VERSION = 'karadalog-cf-v60';   // sw.js の CACHE_VERSION と合わせる
+const APP_VERSION = 'karadalog-cf-v61';   // sw.js の CACHE_VERSION と合わせる
 /* 体組成を測る日の知らせ。アプリは数値を持たない(測った日付だけ)。
  * Web アプリは定時に自分で通知を出せないので、開いたときに画面へ出すだけにしている。 */
 const MEASURE_GAP_WARN = 10;       // 前回からこの日数が空いたら、曜日に関係なく知らせる
@@ -3371,7 +3371,7 @@ function openDemo(key) {
   const a3 = window.Anime3D;
   let player = null;
   if (a3 && a3.can(key, clampLoad(ex, rxOf(key).load), def)) {
-    try { player = new a3.Player($('#demo-3d'), def, onFrame); } catch (e) { player = null; $('#demo-3d').innerHTML = ''; }
+    try { player = new a3.Player($('#demo-3d'), def, onFrame, key); } catch (e) { player = null; $('#demo-3d').innerHTML = ''; }
   }
   $('#demo-3d').hidden = !player;
   $('#demo-hint').hidden = !player;

@@ -36,13 +36,14 @@
 
   const P = p => [p.x, GROUND - p.y];
 
-  /* 3D 表示のために、描く代わりに体の部品を書き留める入れ物(capture の間だけ使う)。
-   * 体以外のもの(椅子・壁・チューブ・正面向きの肩の線)を描こうとしたら other を立てる */
+  /* 3D 表示のために、描く代わりに体の部品と道具を書き留める入れ物(capture の間だけ使う)。
+   * parts は体、props は道具(椅子・台・壁・チューブなど)、front は正面向きの絵かどうか */
   let REC = null;
   const copyPts = pts => pts.map(p => ({ x: p.x, y: p.y }));
+  const note = o => { if (REC) REC.props.push(o); };   // 2D では何もしない
 
   function line(g, pts, color, w) {
-    if (REC) { REC.other = true; return; }
+    if (REC) { note({ kind: 'line', pts: copyPts(pts), w: w, color: color }); return; }
     g.strokeStyle = color; g.lineWidth = w; g.lineCap = 'round'; g.lineJoin = 'round';
     g.beginPath();
     pts.forEach((p, i) => { const [x, y] = P(p); if (i) g.lineTo(x, y); else g.moveTo(x, y); });
@@ -57,12 +58,13 @@
 
   /* 床からの四角(椅子・段差など)。x, y は左下 */
   function box(g, x, y, w, h, color) {
-    if (REC) { REC.other = true; return; }
+    if (REC) { note({ kind: 'box', x: x, y: y, w: w, h: h }); return; }
     g.fillStyle = color;
     g.fillRect(x, GROUND - y - h, w, h);
   }
 
   function chair(g, x, seat, col) {
+    if (REC) { note({ kind: 'chair', x: x, seat: seat }); return; }
     box(g, x, seat - 6, 46, 6, col.floor);
     box(g, x + 3, 0, 5, seat - 6, col.floor);
     box(g, x + 38, 0, 5, seat - 6, col.floor);
@@ -71,12 +73,14 @@
 
   /* チューブ。端は手(または足・アンカー) */
   function band(g, a, b, col) {
+    if (REC) { note({ kind: 'band', pts: copyPts([a, b]) }); return; }
     g.save(); g.globalAlpha = 0.75;
     line(g, [a, b], col.accent, 3);
     g.restore();
   }
 
   function anchor(g, a, col) {
+    if (REC) { note({ kind: 'anchor', pts: copyPts([a]) }); return; }
     line(g, [pt(a.x + 4, 0), pt(a.x + 4, GROUND - 4)], col.floor, 4);   // ドア
     const [x, y] = P(a);
     g.fillStyle = col.accent; g.beginPath(); g.arc(x, y, 4, 0, Math.PI * 2); g.fill();
@@ -131,6 +135,7 @@
 
   /* 正面向きの体。lean で上体を左右へ寄せる */
   function front(o) {
+    if (REC) REC.front = true;
     const sx = 160 + (o.lean || 0), hx = 160 + (o.lean || 0) * 0.35;
     const f = {
       hipC: pt(hx, 98), shC: pt(sx, 152),
@@ -575,6 +580,7 @@
       draw(g, s, col) {
         floor(g, col);
         const [ax, ay] = P(AN);
+        note({ kind: 'line', pts: [pt(AN.x - 26, AN.y), pt(AN.x + 26, AN.y)], w: 4, color: col.floor });
         g.strokeStyle = col.floor; g.lineWidth = 4;
         g.beginPath(); g.moveTo(ax - 26, ay); g.lineTo(ax + 26, ay); g.stroke();
         const f = front({ feet: 22 });
@@ -671,6 +677,7 @@
         drawFront(g, f, col);
         const a = frontArms(g, f, hL, hR, col);
         const [ax, ay] = P(AN);              // アンカーは手前にあるので点で示す
+        note({ kind: 'anchor', pts: copyPts([AN]), front: true });
         g.fillStyle = col.accent; g.beginPath(); g.arc(ax, ay, 4, 0, Math.PI * 2); g.fill();
         return Object.assign(f, a);
       },
@@ -1003,6 +1010,7 @@
         const sh = ik(hip, hand, L.torso, ARM - 2, 1);
         const el = mid(sh, hand);
         const hd = step(sh, L.neck + L.head, angle(hip, sh));
+        note({ kind: 'wheel', pts: [pt(s.rx, 10)], r: 9 });
         g.strokeStyle = col.far; g.lineWidth = 4;
         const [rx, ry] = P(pt(s.rx, 10));
         g.beginPath(); g.arc(rx, ry, 9, 0, Math.PI * 2); g.stroke();
@@ -1241,15 +1249,16 @@
     return { label: f.label, on: on };
   }
 
-  /* sec 秒目の姿勢を、描かずに体の部品として返す(3D 表示用)。
-   * other が true なら、体のほかに椅子・壁などがある(3D ではまだ出せない) */
+  /* sec 秒目の姿勢を、描かずに体の部品と道具として返す(3D 表示用)。
+   * 色は名前で渡す(道具の線が壁なのかチューブなのかを、色の名前で見分ける) */
+  const TAGS = { ink: 'ink', far: 'far', floor: 'floor', accent: 'accent', card: '', hot: 'hot' };
   function capture(def, sec) {
     const f = frameOf(def.phases, def.cycle, sec);
-    const rec = { parts: [], other: false };
+    const rec = { parts: [], props: [], front: false };
     REC = rec;
     let J;
-    try { J = def.draw(NOOP, lerpPose(def.A, def.B, f.p), {}) || {}; } finally { REC = null; }
-    return { f: f, J: J, parts: rec.parts, other: rec.other };
+    try { J = def.draw(NOOP, lerpPose(def.A, def.B, f.p), TAGS) || {}; } finally { REC = null; }
+    return { f: f, J: J, parts: rec.parts, props: rec.props, front: rec.front };
   }
 
   /* 吹き出しの置き場所探しに使う、体の大まかな形(太い線)を描く */
@@ -1323,6 +1332,7 @@
     frameOf: frameOf,
     // 3D 表示(anime3d.js)が使う
     size: { W: W, H: H, GROUND: GROUND },
+    bones: L,
     colors: colors,
     capture: capture,
     decorate: decorate,
